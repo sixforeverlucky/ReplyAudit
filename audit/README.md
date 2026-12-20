@@ -1,40 +1,51 @@
-# ReplyAudit · 客服答复质检 Agent
+# 一条回复如何生成质检报告
 
-客服说“订单 DEMO-1001 已签收，签收后 30 天内可退货”。发给顾客之前，怎样发现两处错误？
+[返回项目首页](../README.md) · [核心实现](agent.py) · [单元测试](test_agent.py)
 
-这个 Python 工作流复用上级目录的模拟数据，输出逐字段核查记录。独立运行，尚未接入 TypeScript 客服主循环。
+以 `DEMO-9999 运输中，30天内退货` 为例。订单不存在，但店铺政策仍然可以核查。这个例子能看出为什么程序需要逐项记录结果。
 
-## 运行
+## 从 audit() 读起
 
-在包含 audit 和 data 的目录执行。实测 Python 3.14，默认无需联网、密钥或 pip 安装。
+1. **提取事实**。函数 `plan()` 返回两个待核查项，分别是订单状态 `运输中` 和退货天数 `30`。订单号是查表的键。检测到多个不同订单号或歧义时，程序会返回空列表。
+2. **分配任务**。`Decide.post()` 从 `pending` 取出一项写进 `claim`，返回字段名。两个字段共用一个 `Check` 节点，节点内部根据字段选择数据源。
+3. **查询依据**。`Check.prep()` 读取当前任务，`exec()` 查询 [订单表](../data/orders.json) 或 [退货政策](../data/policies.json)，`post()` 将记录追加到 `checks` 并返回决策节点。
+4. **汇总结论**。`Report` 先检查是否存在已确认的冲突。没有冲突时，只有非空且全部匹配的记录才返回“已核字段一致”，其余情况都返回“待复核”。
 
-```powershell
-python -X utf8 audit/agent.py
-python -X utf8 audit/agent.py "DEMO-1002 已签收，7天内退货"
-python -m unittest discover -s audit -v
+| 阶段 | 剩余任务 | 已记录的结果 |
+| --- | --- | --- |
+| 初始化 | 订单状态、退货期限 | 空 |
+| 第一轮结束 | 退货期限 | 查不到订单，状态待复核 |
+| 第二轮结束 | 空 | 保留第一条记录，新增 30 天与 7 天冲突 |
+| 汇总 | 空 | 发现冲突 |
+
+每轮消耗一项任务，检查节点不会新增任务，因此当前版本最多核查两次。每次调用都会新建共享字典，不保留上一次的结果。
+
+## PocketFlow 做了什么
+
+```python
+decide - "status" >> check
+decide - "days" >> check
+check - "decide" >> decide
+decide - "report" >> report
 ```
 
-| 默认示例 | 客服声称 | 证据值 | 来源 |
-|---|---|---|---|
-| 订单状态 | 已签收 | 运输中 | [DEMO-1001](../data/orders.json) |
-| 退货申请期限 | 30 天 | 7 天 | [POL-RET-01](../data/policies.json) |
+这四行登记节点之间的跳转条件。真正启动循环的是 `Flow(start=decide).run(shared)`。可以在 [框架源码](pocketflow/__init__.py) 中查看 `BaseNode._run` 如何按顺序调用三个方法，以及 `Flow._orch` 如何根据返回值找到下一个节点。
 
-第二条命令应返回“已核字段一致”。把订单号改成 DEMO-9999，再观察 expected 为什么变成 null。
+[上游示例](https://github.com/The-Pocket/PocketFlow/blob/f74d023f93607b8c3268133339a5e532a949898c/cookbook/pocketflow-agent/flow.py) 由模型决定继续搜索还是回答。ReplyAudit 根据待核查字段选择下一步，便于复现每次判断。
 
-## 对照源码读一遍
+## 可选的本地模型
 
-1. 先看 [上游 flow.py](https://github.com/The-Pocket/PocketFlow/blob/f74d023f93607b8c3268133339a5e532a949898c/cookbook/pocketflow-agent/flow.py)。DecideAction 让模型选择搜索或回答。SearchWeb 把结果追加到 context，再回到决策点。AnswerQuestion 汇总答案并结束。箭头表示下一步去哪里。
-2. 打开 [框架源码](pocketflow/__init__.py)，从 Flow._orch 的 while 开始。每轮调用当前节点的 _run，再按返回的动作名查 successors。BaseNode._run 依次调用 prep 取数据、exec 做计算、post 写回共享字典并返回动作。减号和右移运算符在这里用来登记路由。
-3. 打开 [agent.py](agent.py)，从底部 audit 入口往上读。plan 从一句话中提取字段，默认示例得到两个待核查项。shared 是单次请求的工作区，pending 放剩余任务，claim 放当前任务，checks 保存证据。
-4. Decide 每轮取出一项。Check 根据字段读取订单或政策，只把核查结果写回。第一次返回 decide 时还剩退货期限，第二次返回时队列为空，于是转向 Report。每轮消耗一项，最多核查两项。
-5. Report 优先报告冲突。缺少证据或没有可核查字段时转人工。只有全部已提取字段匹配才显示“已核字段一致”。看 [测试](test_agent.py) 了解分支行为。
+在仓库根目录执行以下命令。需要本机已启动 Ollama，且已安装默认模型 `qwen2.5:3b`。可通过环境变量 `AUDIT_MODEL` 指定其他本地模型。
 
-## 模型与边界
+```bash
+python -X utf8 audit/agent.py --ollama "DEMO-1001 运输中，7天内退货"
+```
 
-默认采用规则路由。可选运行 python audit/agent.py --ollama，需本机已有 Ollama 服务及 qwen2.5:3b 模型，可通过 AUDIT_MODEL 改名。模型独立抽取字段，与规则不一致或请求超时时转人工。模型不决定事实真伪。测试使用模拟模型，未验证真实推理服务。
+`extract()` 将回复发送到本机的 `127.0.0.1:11434`。模型负责提取字段，不读取订单表。规则和模型提取结果相同才进入核查循环。请求超时、返回内容无法解析或两者有分歧时，程序返回“待复核”和空记录。当前报告无法区分这些原因。
 
-只用于模拟数据。没有客户身份验证。规则仅识别两种状态和数字天数，复杂语句可能漏判或误判，例如把配送天数误当退货期限。不能据此自动放行整段答复。
+## 复现边界情况
 
-## 来源
+- `DEMO-1001 已签收，如有不便请谅解` 会因“不”字触发整句复核，漏掉前半句的物流冲突。
+- `DEMO-1002 已签收，支持七天退货` 只核查订单状态。中文数字“七”没有被提取，查看 `checks` 才能知道实际覆盖了哪些字段。
 
-沿用 [PocketFlow Agent 示例](https://github.com/The-Pocket/PocketFlow/tree/f74d023f93607b8c3268133339a5e532a949898c/cookbook/pocketflow-agent) 的决策循环，重写质检节点和测试。随附 PocketFlow 核心源码及 [MIT 许可](pocketflow/LICENSE)，版权归 Zachary Huang。
+改进时可以先把这两条样本写成回归测试，再为每个分句分别识别否定词和期限。
